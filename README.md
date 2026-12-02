@@ -18,7 +18,8 @@ full-screen like an app.
 - Every arrow shows the shop's compass bearing (degrees from true north). The
   faint arrows are numbered to match the list.
 - Tap a shop in the list to point the main arrow at it instead. **‹ Nearest**
-  (top left) goes back to the closest shop.
+  (top left) goes back to the closest shop, and so does reopening the app or
+  coming back to it after more than 5 minutes.
 - **km / mi** (top right) switches between metric and imperial distances.
 - **Telemetry** (the waveform button, top right) records every sensor the app
   reads and graphs it live, a bit like phyphox: heading, tilt, acceleration,

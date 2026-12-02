@@ -88,11 +88,12 @@ let decl = 12.8;         // magnetic declination where you are
 let live = null;         // {lat, lon, shops} from OpenStreetMap when outside REGION
 let nextLiveFetch = 0;   // don't hammer the free API
 let tm = null;           // telemetry recorder; telemetry.js fills this in
-let pinned = null;       // a shop picked from the list, or null to follow the nearest
+let pinned = null;       // a shop picked from the list, or null to follow the nearest (not saved:
+                         // a pick lasts while you're using the app, see "Back to nearest")
 let imperial = false;    // miles and feet instead of km and m
 let kinds = new Set("spbc"); // which kinds of place to point at
 try {
-  pinned = JSON.parse(localStorage.getItem("pinned") || "null");
+  localStorage.removeItem("pinned"); // older versions remembered the pick between visits
   imperial = localStorage.getItem("units") === "imperial";
   if (localStorage.getItem("kinds")) kinds = new Set(localStorage.getItem("kinds"));
 } catch {}
@@ -803,6 +804,28 @@ function startExtraSensors() {
   }
 }
 
+// ------------------------------------------------------- back to nearest --
+// A place picked from the list is for now, not for next time: reopening the
+// app (a reload), or coming back after more than a few minutes away, points
+// at the nearest place again. A quick look at another app keeps the pick.
+
+const PICK_KEEP_MS = 5 * 60 * 1000;
+let hiddenAt = 0;
+
+function backToNearest() {
+  if (!pinned) return;
+  pinned = null;
+  pickTargets();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  if (hiddenAt && Date.now() - hiddenAt > PICK_KEEP_MS) backToNearest(); // wall clock: runs on while iOS pauses the page
+  hiddenAt = 0;
+});
+// Safari can bring a page back from memory instead of reloading it.
+addEventListener("pageshow", (e) => { if (e.persisted) backToNearest(); });
+
 // ------------------------------------------------------------------ start --
 
 // iOS (and some Chrome builds) only send compass data after a tap and a
@@ -879,14 +902,9 @@ async function load() {
     const t = btn && targets[+btn.dataset.slot];
     if (!t) return;
     pinned = { lat: t.shop.lat, lon: t.shop.lon, name: t.shop.name, kind: t.shop.kind };
-    save("pinned", JSON.stringify(pinned));
     pickTargets();
   });
-  $("nearest").addEventListener("click", () => {
-    pinned = null;
-    save("pinned", "null");
-    pickTargets();
-  });
+  $("nearest").addEventListener("click", backToNearest);
 
   // km / mi
   const unitBtns = document.querySelectorAll(".units button");
