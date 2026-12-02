@@ -4,6 +4,7 @@
 
 const ARROWS = 6;         // the nearest shop + the next 5
 const ON_TARGET_DEG = 12; // main arrow goes green when you're facing the shop
+const UPDATE_MS = 500;    // how often location is requested and distances and the list refresh
 
 // Phones report heading against magnetic north; shop bearings are against true
 // north. The gap (declination) is +12.8° in Sydney but -1.5° in Perth, so look
@@ -66,6 +67,8 @@ const arrowEls = [$("a0"), $("a1"), $("a2"), $("a3"), $("a4"), $("a5")];
 const labelEls = [0, 1, 2, 3, 4, 5].map((i) => $("l" + i));
 const bearingEls = labelEls.map((g) => g.querySelector(".b"));
 const numEls = labelEls.map((g) => g.querySelector(".k"));
+const mainBase = arrowEls[0].querySelector(".base");
+const mainTints = [...arrowEls[0].querySelectorAll(".tint")];
 
 let shops = [];          // [{lat, lon, name, kind}] - kind: s bottle shop, p pub, b bar, c club
 let here = null;         // {lat, lon}
@@ -84,6 +87,7 @@ let locationOff = false;
 let decl = 12.8;         // magnetic declination where you are
 let live = null;         // {lat, lon, shops} from OpenStreetMap when outside REGION
 let nextLiveFetch = 0;   // don't hammer the free API
+let tm = null;           // telemetry recorder; telemetry.js fills this in
 let pinned = null;       // a shop picked from the list, or null to follow the nearest
 let imperial = false;    // miles and feet instead of km and m
 let kinds = new Set("spbc"); // which kinds of place to point at
@@ -243,33 +247,52 @@ function pickTargets() {
 
   // Keep the closest few without sorting the whole list (skipping a picked shop,
   // which always takes the main arrow).
-  const pinKey = pinned && shopKey(pinned);
+  // Ranking ~3,500 places twice a second: a flat-earth distance (no trig per
+  // place) is plenty to sort them; the winners get the exact distance below.
   const best = [];
+  const kx = Math.cos(rad(here.lat)), hl = here.lat, hn = here.lon;
   for (const shop of outside ? live.shops : shops) {
-    if (!kinds.has(shop.kind) || shop === pinned || (pinKey && shopKey(shop) === pinKey)) continue;
-    const d = metres(here.lat, here.lon, shop.lat, shop.lon);
+    if (!kinds.has(shop.kind) || shop === pinned ||
+        (pinned && shop.lat === pinned.lat && shop.lon === pinned.lon)) continue;
+    const dx = (shop.lon - hn) * kx, dy = shop.lat - hl;
+    const d = dx * dx + dy * dy;
     if (best.length === ARROWS && d >= best[ARROWS - 1].d) continue;
     let i = best.length;
     while (i > 0 && best[i - 1].d > d) i--;
     best.splice(i, 0, { shop, d });
     if (best.length > ARROWS) best.pop();
   }
+  for (const b of best) b.d = metres(hl, hn, b.shop.lat, b.shop.lon);
+  best.sort((a, b) => a.d - b.d);
   if (pinned) {
     best.unshift({ shop: pinned, d: metres(here.lat, here.lon, pinned.lat, pinned.lon) });
     best.length = Math.min(best.length, ARROWS);
   }
   targets = best; // arrows whose shop changed swing over from where they were
-  $("nearest").hidden = !pinned;
+  if (tm) tm.target();
+  if ($("nearest").hidden !== !pinned) $("nearest").hidden = !pinned;
 
   if (best.length) {
-    distEl.textContent = needsTap ? "" : formatDistance(best[0].d);
+    const dist = needsTap ? "" : formatDistance(best[0].d);
+    if (distEl.textContent !== dist) distEl.textContent = dist;
     if (needsTap) status("Tap anywhere to start"); else showShop(best[0].shop);
   } else {
     distEl.textContent = "";
     status("None nearby");
   }
 
-  // The next five, smaller, under the main readout.
+  // The next five, smaller, under the main readout. This runs every half
+  // second, so if the same shops are listed just update their distances -
+  // rebuilding the rows would swallow a tap that lands mid-update.
+  const listKey = best.slice(1).map(({ shop }) => shopKey(shop) + shop.kind).join("|");
+  if (listKey === shownList) {
+    othersEl.querySelectorAll(".d").forEach((el, i) => {
+      const text = formatDistance(best[i + 1].d);
+      if (el.textContent !== text) el.textContent = text;
+    });
+    return;
+  }
+  shownList = listKey;
   othersEl.replaceChildren(...best.slice(1).map(({ shop, d }, i) => {
     const li = document.createElement("li"), btn = document.createElement("button");
     btn.type = "button";
@@ -303,13 +326,26 @@ function onHeading(magnetic) {
   heading = (deg(Math.atan2(hy, hx)) + 360) % 360;
 }
 
+// Raw readings, kept for the landscape sensor panel.
+const raw = { ori: null, oriCount: 0, mag: null, pos: null, posCount: 0, motion: null, motionCount: 0, extra: {} };
+
+// Both report where the top of the phone points; adding the screen angle makes
+// it where the top of the *screen* points, so landscape works too.
 function onOrientation(e) {
+  raw.ori = e; raw.oriCount++;
+  let mag = null;
   if (typeof e.webkitCompassHeading === "number" && e.webkitCompassHeading >= 0) {
-    onHeading(e.webkitCompassHeading); // iOS: already a compass heading
+    mag = e.webkitCompassHeading + screenAngle(); // iOS: already a compass heading
   } else if (e.absolute && typeof e.alpha === "number") {
-    onHeading(360 - e.alpha + screenAngle()); // Android: alpha runs anticlockwise
+    mag = 360 - e.alpha + screenAngle(); // Android: alpha runs anticlockwise
   }
+  if (mag !== null) {
+    raw.mag = ((mag % 360) + 360) % 360;
+    onHeading(mag);
+  }
+  if (tm) tm.orientation(e, mag !== null);
 }
+const onMotion = (e) => { raw.motion = e; raw.motionCount++; }; // only listened to in landscape
 
 // Listen to both: Android sends the compass on "deviceorientationabsolute",
 // iPhones on "deviceorientation" (with webkitCompassHeading). onOrientation
@@ -340,6 +376,7 @@ function spring(x, v, target, dt, { k, c }) {
 }
 
 let shownShop = null; // the shop whose name is showing
+let shownList = "";    // which shops the list rows are for
 
 function status(text) {
   nameEl.classList.add("status");
@@ -394,38 +431,63 @@ for (const q of ["(prefers-color-scheme: dark)", "(prefers-contrast: more)"]) {
 
 // ---------------------------------------------------------------- drawing --
 
+// Only touch the DOM when a value really changes: every write makes Safari
+// redo style work, and display/colour writes can force a redraw.
+function setTransform(el, v) { if (el._tf !== v) { el._tf = v; el.style.transform = v; } }
+function show(el, on) { if (el._on !== on) { el._on = on; el.style.display = on ? "" : "none"; } }
+function setColour(el, prop, v) { if (el._c !== v) { el._c = v; el.style[prop] = v; } }
+function setOpacity(el, v) { if (el._o !== v) { el._o = v; el.style.opacity = v; } }
+
+// px per dial unit (the dial is 100 units across); labels are sized from it.
+let u = 3.6;
+function measureDial() {
+  const w = $("wrap").clientWidth;
+  if (!w || Math.abs(w / 100 - u) < 0.005) return;
+  u = w / 100;
+  $("wrap").style.setProperty("--u", `${u}px`);
+  labelW.fill(0); // font sizes changed: measure the labels again
+}
+
 function frame(now) {
   const dt = Math.min((now - (lastFrame || now)) / 1000, 0.1);
   lastFrame = now;
+  if (tm) {
+    tm.frame(now);
+    if (tm.covering) { requestAnimationFrame(frame); return; } // compass is hidden under the graphs
+  }
   const turn = reduceMotion.matches ? TURN_REDUCED : TURN;
 
   // No compass (e.g. a laptop)? Draw it north-up so the arrows are still bearings.
   const h = heading ?? 0;
   [dialAngle, dialVel] = spring(dialAngle, dialVel, dialAngle + wrap180(-h - dialAngle), dt, turn);
-  dialEl.style.transform = `rotate(${dialAngle}deg)`;
+  setTransform(dialEl, `rotate(${dialAngle.toFixed(2)}deg)`);
 
   for (let i = 0; i < ARROWS; i++) {
     const t = here && targets[i];
-    arrowEls[i].style.display = t ? "" : "none";
+    show(arrowEls[i], !!t);
     if (!t) { angles[i] = null; continue; }
     const b = bearing(here.lat, here.lon, t.shop.lat, t.shop.lon);
     const want = b - h;
     if (angles[i] === null) { angles[i] = want; vel[i] = 0; }
     [angles[i], vel[i]] = spring(angles[i], vel[i], angles[i] + wrap180(want - angles[i]), dt, turn);
-    const scale = i === 0 && pop !== 1 ? ` translate(50 50) scale(${pop.toFixed(4)}) translate(-50 -50)` : "";
-    arrowEls[i].setAttribute("transform", `rotate(${angles[i].toFixed(2)} 50 50)${scale}`);
+    const scale = i === 0 && pop !== 1 ? ` scale(${pop.toFixed(4)})` : "";
+    setTransform(arrowEls[i], `rotate(${angles[i].toFixed(2)}deg)${scale}`);
     bearings[i] = Math.round(b) % 360;
   }
 
   placeLabels();
+  if (isLandscape && sensorRows) updateSensors();
 
   // Main arrow: green when you're facing the shop, through yellow and orange,
   // to red when it's behind you.
   const facing = heading !== null && angles[0] !== null;
   const off = facing ? Math.abs(wrap180(angles[0])) : 0;
-  const colour = facing ? arrowColour(off) : "";
-  arrowEls[0].style.fill = colour;
-  bearingEls[0].style.fill = colour;
+  // Arrow: show colour stop i, fade stop i+1 in over it (green, yellow, orange, red at 0/60/120/180°).
+  const x = facing ? (Math.min(off, 180) / 60) : 0, seg = Math.min(Math.floor(x), 2), f = x - seg;
+  setOpacity(mainBase, facing ? "0" : "1");
+  mainTints.forEach((el, i) => setOpacity(el, !facing ? "0" : i === seg ? "1" : i === seg + 1 ? f.toFixed(3) : "0"));
+  // Label: same colours, but only re-coloured every 5° (text has to be redrawn to change colour).
+  setColour(bearingEls[0], "color", facing ? arrowColour(Math.round(off / 5) * 5) : "");
 
   const on = facing && off < ON_TARGET_DEG;
   if (on && !wasOnTarget) {
@@ -433,118 +495,313 @@ function frame(now) {
     if (!reduceMotion.matches) popVel += 1.1; // a small "got it" pop
   }
   wasOnTarget = on;
-  [pop, popVel] = spring(pop, popVel, 1, dt, POP);
-  if (Math.abs(pop - 1) < 1e-4 && Math.abs(popVel) < 1e-3) { pop = 1; popVel = 0; }
+  if (pop !== 1 || popVel !== 0) {
+    [pop, popVel] = spring(pop, popVel, 1, dt, POP);
+    if (Math.abs(pop - 1) < 1e-4 && Math.abs(popVel) < 1e-3) { pop = 1; popVel = 0; }
+  }
 
   requestAnimationFrame(frame);
 }
 
 // Labels: bearing near each arrow's tip, plus list numbers on the faint ones.
-// Shops in (almost) the same direction - common at shopping centres - share
-// one label like "3 4 5 / 340°"; ones hiding under the main arrow put their
-// numbers on its label. Labels stay inside the tick ring, off the main arrow
-// and the N, and slide around the dial (keeping the arrows' order) if crowded.
+// Text only changes when you move; measuring happens then, not every frame.
+const labelPx = labelEls.map(() => [0, 0]);
+const labelH = new Array(ARROWS).fill(0);
 function setLabel(i, nums, deg) {
-  labelEls[i].style.display = "";
+  show(labelEls[i], true);
   const b = `${deg}°`;
   if (numEls[i].textContent === nums && bearingEls[i].textContent === b && labelW[i]) return;
   numEls[i].textContent = nums;
   bearingEls[i].textContent = b;
-  if (i === 0) bearingEls[0].setAttribute("y", nums ? -2.2 : 0);
-  labelW[i] = Math.max(bearingEls[i].getComputedTextLength(),
-    nums ? numEls[i].getComputedTextLength() : 0, 2.6) + 1.4; // + halo
+  const w = labelEls[i].offsetWidth, hgt = labelEls[i].offsetHeight;
+  labelPx[i] = [w, hgt];
+  labelW[i] = w / u + 1;     // + halo, in dial units
+  labelH[i] = hgt / u + 0.4;
 }
 
 function placeLabels() {
-  for (const g of labelEls) g.style.display = "none";
-  if (angles[0] === null) return;
-
-  const near = (i, j) => Math.abs(wrap180(angles[i] - angles[j])) < GROUP_DEG;
-  const faint = [1, 2, 3, 4, 5].filter((i) => angles[i] !== null);
-  const underMain = faint.filter((i) => near(i, 0));
-  const groups = [];
-  for (const i of faint.filter((i) => !near(i, 0))
-    .sort((a, b) => ((angles[a] - angles[0] + 720) % 360) - ((angles[b] - angles[0] + 720) % 360))) {
-    const g = groups[groups.length - 1];
-    if (g && near(i, g[0])) g.push(i); else groups.push([i]);
-  }
-
-  const n = rad(dialAngle); // the N on the dial counts as taken
-  const boxes = [{ x: 50 + 45.75 * Math.sin(n), y: 50 - 45.75 * Math.cos(n), w: 4.4, h: 4.4 }];
-  const fits = (box) => !boxes.some((o) => Math.abs(o.x - box.x) < (o.w + box.w) / 2 + 0.5 &&
-                                           Math.abs(o.y - box.y) < (o.h + box.h) / 2 + 0.5);
-  const place = (i, angle, h, offsets) => {
-    const w = labelW[i];
-    let pick = null;
-    search:
-    for (const edge of i === 0 ? [LABEL_EDGE] : [LABEL_EDGE, LABEL_EDGE - 10]) {
-      for (const off of offsets) {
-        if (edge < LABEL_EDGE && Math.abs(wrap180(angle + off - angles[0])) < 25) continue;
-        const a = rad(angle + off), ux = Math.sin(a), uy = -Math.cos(a);
-        const reach = (w / 2) * Math.abs(ux) + (h / 2) * Math.abs(uy); // centre to edge, along the arrow
-        // Outer ring: clear of the arrow tips (r 32) even if it nudges the ticks.
-        const r = edge === LABEL_EDGE ? Math.max(edge - reach, 33.5 + reach) : edge - reach;
-        const box = { x: 50 + r * ux, y: 50 + r * uy, w, h };
-        if (!pick) pick = box;
-        if (fits(box)) { pick = box; break search; }
-      }
+  const wanted = [false, false, false, false, false, false];
+  if (angles[0] !== null) {
+    const near = (i, j) => Math.abs(wrap180(angles[i] - angles[j])) < GROUP_DEG;
+    const faint = [1, 2, 3, 4, 5].filter((i) => angles[i] !== null);
+    const underMain = faint.filter((i) => near(i, 0));
+    const groups = [];
+    for (const i of faint.filter((i) => !near(i, 0))
+      .sort((a, b) => ((angles[a] - angles[0] + 720) % 360) - ((angles[b] - angles[0] + 720) % 360))) {
+      const g = groups[groups.length - 1];
+      if (g && near(i, g[0])) g.push(i); else groups.push([i]);
     }
-    boxes.push(pick);
-    labelEls[i].setAttribute("transform", `translate(${pick.x.toFixed(2)} ${pick.y.toFixed(2)})`);
-  };
 
-  setLabel(0, underMain.join(" "), bearings[0]);
-  place(0, angles[0], underMain.length ? 9.4 : 5, [0, 7, -7]);
-  for (const g of groups) {
-    const lead = Math.min(...g);
-    const mid = angles[g[0]] + wrap180(angles[g[g.length - 1]] - angles[g[0]]) / 2;
-    setLabel(lead, [...g].sort((a, b) => a - b).join(" "), bearings[lead]);
-    place(lead, mid, 8.6, [0, 8, 16, 24, 32, -8, -16, -24, -32]);
+    const n = rad(dialAngle); // the N on the dial counts as taken
+    const boxes = [{ x: 50 + 45.75 * Math.sin(n), y: 50 - 45.75 * Math.cos(n), w: 4.4, h: 4.4 }];
+    const fits = (box) => !boxes.some((o) => Math.abs(o.x - box.x) < (o.w + box.w) / 2 + 0.5 &&
+                                             Math.abs(o.y - box.y) < (o.h + box.h) / 2 + 0.5);
+    const place = (i, angle, offsets) => {
+      const w = labelW[i], h = labelH[i];
+      let pick = null;
+      search:
+      for (const edge of i === 0 ? [LABEL_EDGE] : [LABEL_EDGE, LABEL_EDGE - 10]) {
+        for (const off of offsets) {
+          if (edge < LABEL_EDGE && Math.abs(wrap180(angle + off - angles[0])) < 25) continue;
+          const a = rad(angle + off), ux = Math.sin(a), uy = -Math.cos(a);
+          const reach = (w / 2) * Math.abs(ux) + (h / 2) * Math.abs(uy); // centre to edge, along the arrow
+          // Outer ring: clear of the arrow tips (r 32) even if it nudges the ticks.
+          const r = edge === LABEL_EDGE ? Math.max(edge - reach, 33.5 + reach) : edge - reach;
+          const box = { x: 50 + r * ux, y: 50 + r * uy, w, h };
+          if (!pick) pick = box;
+          if (fits(box)) { pick = box; break search; }
+        }
+      }
+      boxes.push(pick);
+      wanted[i] = true;
+      const [pw, ph] = labelPx[i];
+      setTransform(labelEls[i], `translate3d(${(pick.x * u - pw / 2).toFixed(1)}px, ${(pick.y * u - ph / 2).toFixed(1)}px, 0)`);
+    };
+
+    setLabel(0, underMain.join(" "), bearings[0]);
+    place(0, angles[0], [0, 7, -7]);
+    for (const g of groups) {
+      const lead = Math.min(...g);
+      const mid = angles[g[0]] + wrap180(angles[g[g.length - 1]] - angles[g[0]]) / 2;
+      setLabel(lead, [...g].sort((a, b) => a - b).join(" "), bearings[lead]);
+      place(lead, mid, [0, 8, 16, 24, 32, -8, -16, -24, -32]);
+    }
   }
+  for (let i = 0; i < ARROWS; i++) if (!wanted[i]) show(labelEls[i], false);
 }
 
 // --------------------------------------------------------------- location --
 
+function onPosition(pos) {
+  // The watch and the half-second request can hand over the same fix.
+  if (raw.pos && pos.timestamp === raw.pos.timestamp) return;
+  const now = performance.now();
+  if (raw.posAt) raw.fixGap = now - raw.posAt;
+  raw.pos = pos; raw.posAt = now; raw.posCount++;
+  here = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+  clearHint("location");
+  // "Precise Location" off gives a fix kilometres out: the nearest shops will be wrong.
+  if (pos.coords.accuracy > 1000) {
+    hint("precise", `Your location is only accurate to about ${Math.round(pos.coords.accuracy / 1000)} km, so ` +
+      "distances will be off. Turn on Precise Location: Settings › Privacy & Security › Location Services › Safari Websites.");
+  } else clearHint("precise");
+  decl = declination(here.lat, here.lon);
+  pickTargets();
+  if (tm) tm.position(pos);
+}
+
+function onPositionError(err) {
+  if (err.code === err.PERMISSION_DENIED) {
+    locationOff = true;
+    distEl.textContent = "";
+    status("Location off");
+    hint("location", IN_APP
+      ? "This app's built-in browser isn't sharing your location. Tap ⋯ or the share button and choose Open in Safari."
+      : "Location is blocked for this site. On iPhone: Settings › Privacy & Security › Location Services › " +
+        "Safari Websites › While Using the App, then reload. Or open the page menu (ᴀA or ⋯ by the address) › " +
+        "Website Settings › Location › Allow.");
+  } else if (!here) {
+    hint("location", "Can't get a location fix yet. Check Location Services is on, or try near a window or outside.");
+  }
+}
+
 function startLocation() {
   if (!navigator.geolocation) { status("No location"); return; }
   status("Locating…");
-  navigator.geolocation.watchPosition(
-    (pos) => {
-      here = { lat: pos.coords.latitude, lon: pos.coords.longitude };
-      clearHint("location");
-      // "Precise Location" off gives a fix kilometres out: the nearest shops will be wrong.
-      if (pos.coords.accuracy > 1000) {
-        hint("precise", `Your location is only accurate to about ${Math.round(pos.coords.accuracy / 1000)} km, so ` +
-          "distances will be off. Turn on Precise Location: Settings › Privacy & Security › Location Services › Safari Websites.");
-      } else clearHint("precise");
-      decl = declination(here.lat, here.lon);
-      pickTargets();
-    },
-    (err) => {
-      if (err.code === err.PERMISSION_DENIED) {
-        locationOff = true;
-        distEl.textContent = "";
-        status("Location off");
-        hint("location", IN_APP
-          ? "This app's built-in browser isn't sharing your location. Tap ⋯ or the share button and choose Open in Safari."
-          : "Location is blocked for this site. On iPhone: Settings › Privacy & Security › Location Services › " +
-            "Safari Websites › While Using the App, then reload. Or open the page menu (ᴀA or ⋯ by the address) › " +
-            "Website Settings › Location › Allow.");
-      } else if (!here) {
-        hint("location", "Can't get a location fix yet. Check Location Services is on, or try near a window or outside.");
-      }
-    },
-    { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 },
-  );
+  const fresh = { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 };
+  navigator.geolocation.watchPosition(onPosition, onPositionError, fresh);
+  // The watch only fires when the phone feels like it; also ask outright every
+  // half second (one request at a time). The phone still decides how often it
+  // has a genuinely new fix - usually about once a second.
+  let asking = false;
+  setInterval(() => {
+    // Only once a first fix has arrived, so requests never stack up behind the permission prompt.
+    if (asking || locationOff || document.hidden || !raw.posAt || performance.now() - raw.posAt < UPDATE_MS) return;
+    asking = true;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => { asking = false; onPosition(pos); },
+      () => { asking = false; },
+      { ...fresh, timeout: 5000 });
+  }, UPDATE_MS);
 }
 
 // ------------------------------------------------------------- wake lock ---
 
+let wakeLock = null;
 async function keepAwake() {
-  try { if (navigator.wakeLock && document.visibilityState === "visible") await navigator.wakeLock.request("screen"); } catch {}
+  try { if (navigator.wakeLock && document.visibilityState === "visible") wakeLock = await navigator.wakeLock.request("screen"); } catch {}
 }
 // The browser drops the lock whenever the tab is hidden; take it back on return.
 document.addEventListener("visibilitychange", keepAwake);
+
+// -------------------------------------------------------------- landscape --
+// Turn the phone sideways and the page glides into two columns: compass on the
+// left, list on the right. FLIP: note where things are, switch the layout,
+// then animate each piece from its old spot to its new one.
+
+const landscapeMq = matchMedia("(orientation: landscape)");
+let isLandscape = null;
+
+function applyLayout(animate) {
+  const want = landscapeMq.matches;
+  if (want === isLandscape) return;
+  const els = [$("wrap"), $("readout"), othersEl];
+  const before = els.map((el) => el.getBoundingClientRect());
+  isLandscape = want;
+  app.classList.toggle("landscape", want);
+  if (want) { renderSensors(); addEventListener("devicemotion", onMotion); } else removeEventListener("devicemotion", onMotion);
+  if (!animate || !app.animate) return;
+
+  if (reduceMotion.matches) {
+    document.querySelector(".content").animate([{ opacity: 0 }, { opacity: 1 }], { duration: 250 });
+    return;
+  }
+  els.forEach((el, i) => {
+    const a = before[i], b = el.getBoundingClientRect();
+    if (!a.width || !b.width) return;
+    const scale = i === 0 ? ` scale(${a.width / b.width})` : ""; // only the compass changes size
+    el.animate([
+      { transformOrigin: "0 0", transform: `translate(${a.left - b.left}px, ${a.top - b.top}px)${scale}` },
+      { transformOrigin: "0 0", transform: "none" },
+    ], { duration: 750, easing: "cubic-bezier(0.32, 0.72, 0, 1)" });
+  });
+  if (want) $("sensors").animate([{ opacity: 0, transform: "translateY(16px)" }, { opacity: 1, transform: "none" }],
+    { duration: 500, delay: 300, easing: "cubic-bezier(0.2, 0.9, 0.25, 1)", fill: "backwards" });
+}
+if (landscapeMq.addEventListener) landscapeMq.addEventListener("change", () => applyLayout(true));
+else landscapeMq.addListener(() => applyLayout(true));
+
+// ---------------------------------------------------------------- sensors --
+// Everything the page reads, redrawn every frame while it's showing.
+
+const num = (v, d = 1, unit = "") => (typeof v === "number" && isFinite(v) ? `${v.toFixed(d)}${unit}` : "—");
+const xyz = (o, d = 2) => (o && o.x !== null && o.x !== undefined ? `${num(o.x, d)}  ${num(o.y, d)}  ${num(o.z, d)}` : "—");
+const yesNo = (v) => (v === undefined || v === null ? "—" : v ? "yes" : "no");
+
+const SENSORS = [
+  ["Location (GPS)", [
+    ["Latitude", () => num(raw.pos?.coords.latitude, 6, "°")],
+    ["Longitude", () => num(raw.pos?.coords.longitude, 6, "°")],
+    ["Accuracy", () => num(raw.pos?.coords.accuracy, 0, " m")],
+    ["Altitude", () => num(raw.pos?.coords.altitude, 1, " m")],
+    ["Altitude accuracy", () => num(raw.pos?.coords.altitudeAccuracy, 0, " m")],
+    ["Speed", () => (raw.pos?.coords.speed == null ? "—" : `${num(raw.pos.coords.speed, 1, " m/s")}  (${num(raw.pos.coords.speed * 3.6, 0, " km/h")})`)],
+    ["GPS course", () => num(raw.pos?.coords.heading, 0, "°")],
+    ["Since last fix", () => (raw.posAt ? `${((performance.now() - raw.posAt) / 1000).toFixed(2)} s` : "—")],
+    ["Time between fixes", () => (raw.fixGap ? `${(raw.fixGap / 1000).toFixed(2)} s` : "—")],
+    ["Location requested", () => `every ${UPDATE_MS / 1000} s`],
+    ["Fixes", () => String(raw.posCount)],
+  ]],
+  ["Compass (device orientation)", [
+    ["Event", () => (raw.ori ? raw.ori.type : "—")],
+    ["Alpha (z)", () => num(raw.ori?.alpha, 1, "°")],
+    ["Beta (x, tilt)", () => num(raw.ori?.beta, 1, "°")],
+    ["Gamma (y, roll)", () => num(raw.ori?.gamma, 1, "°")],
+    ["Absolute", () => yesNo(raw.ori?.absolute)],
+    ["iOS compass heading", () => num(raw.ori?.webkitCompassHeading, 1, "°")],
+    ["iOS compass accuracy", () => (raw.ori?.webkitCompassAccuracy >= 0 ? `±${raw.ori.webkitCompassAccuracy.toFixed(0)}°` : "—")],
+    ["Screen angle", () => `${screenAngle()}°`],
+    ["Magnetic heading", () => num(raw.mag, 1, "°")],
+    ["Declination", () => num(decl, 1, "°")],
+    ["True heading (smoothed)", () => num(heading, 1, "°")],
+    ["Events", () => String(raw.oriCount)],
+  ]],
+  ["Motion", [
+    ["Acceleration x y z", () => xyz(raw.motion?.acceleration) + (raw.motion?.acceleration?.x != null ? " m/s²" : "")],
+    ["With gravity x y z", () => xyz(raw.motion?.accelerationIncludingGravity) + (raw.motion?.accelerationIncludingGravity?.x != null ? " m/s²" : "")],
+    ["Rotation α β γ", () => { const r = raw.motion?.rotationRate; return r && r.alpha != null ? `${num(r.alpha, 0)}  ${num(r.beta, 0)}  ${num(r.gamma, 0)} °/s` : "—"; }],
+    ["Interval", () => num(raw.motion?.interval, 0, " ms")],
+    ["Events", () => String(raw.motionCount)],
+    ["Magnetometer", () => (raw.extra.mag ? `${xyz(raw.extra.mag, 0)} µT` : raw.extra.magErr || "—")],
+    ["Ambient light", () => (raw.extra.lux != null ? `${raw.extra.lux.toFixed(0)} lx` : raw.extra.luxErr || "—")],
+  ]],
+  ["Pointing at", [
+    ["Place", () => (targets[0] ? targets[0].shop.name : "—")],
+    ["Kind", () => (targets[0] ? { s: "Bottle shop", p: "Pub", b: "Bar", c: "Club" }[targets[0].shop.kind] : "—")],
+    ["Coordinates", () => (targets[0] ? `${targets[0].shop.lat.toFixed(5)}, ${targets[0].shop.lon.toFixed(5)}` : "—")],
+    ["Distance", () => (targets[0] ? num(targets[0].d, 0, " m") : "—")],
+    ["Bearing", () => (targets[0] ? `${bearings[0]}°` : "—")],
+    ["Arrow angle on screen", () => num(angles[0] === null ? null : wrap180(angles[0]), 1, "°")],
+    ["Picked by you", () => yesNo(!!pinned)],
+  ]],
+  ["Data", [
+    ["Source", () => (here && !inRegion(here) ? live?.source ?? (lookupFailed ? "unreachable" : "loading") : "Built-in list")],
+    ["Places loaded", () => String(here && !inRegion(here) ? live?.shops.length ?? 0 : shops.length)],
+    ["List updated", () => raw.extra.updated || "—"],
+    ["Showing", () => [...kinds].map((k) => ({ s: "bottle shops", p: "pubs", b: "bars", c: "clubs" }[k])).join(", ")],
+    ["Units", () => (imperial ? "imperial" : "metric")],
+  ]],
+  ["Device", [
+    ["Orientation", () => (screen.orientation ? `${screen.orientation.type} (${screen.orientation.angle}°)` : `${window.orientation ?? 0}°`)],
+    ["Viewport", () => `${innerWidth} × ${innerHeight} @${devicePixelRatio}x`],
+    ["Screen awake", () => (wakeLock ? yesNo(!wakeLock.released) : "not available")],
+    ["Online", () => yesNo(navigator.onLine)],
+    ["Network", () => (navigator.connection ? `${navigator.connection.effectiveType || "?"}, ${navigator.connection.downlink ?? "?"} Mb/s` : "not available")],
+    ["Battery", () => (raw.extra.battery ? `${Math.round(raw.extra.battery.level * 100)}%${raw.extra.battery.charging ? ", charging" : ""}` : "not available")],
+    ["Appearance", () => `${matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"}${reduceMotion.matches ? ", reduce motion" : ""}`],
+  ]],
+];
+
+let sensorRows = null;
+function renderSensors() {
+  const box = $("sensors");
+  if (!sensorRows) {
+    sensorRows = [];
+    for (const [title, rows] of SENSORS) {
+      const h = document.createElement("h2"), dl = document.createElement("dl");
+      h.textContent = title;
+      for (const [label, get] of rows) {
+        const r = document.createElement("div"), dt = document.createElement("dt"), dd = document.createElement("dd");
+        r.className = "r"; dt.textContent = label;
+        r.append(dt, dd); dl.append(r);
+        sensorRows.push([dd, get, r]);
+      }
+      box.append(h, dl);
+    }
+    const note = document.createElement("p");
+    note.className = "note";
+    note.textContent = "Headings are degrees clockwise from north. Some sensors only exist on some phones.";
+    box.append(note);
+    startExtraSensors();
+    // Only rows you can see get updated (the column scrolls).
+    if (window.IntersectionObserver) {
+      const io = new IntersectionObserver((entries) => {
+        for (const e of entries) e.target._seen = e.isIntersecting;
+      }, { root: $("side") });
+      for (const [, , r] of sensorRows) { r._seen = true; io.observe(r); }
+    }
+  }
+}
+
+// Called from frame(), so the panel moves as smoothly as the compass. Only
+// values that actually changed are written.
+function updateSensors() {
+  for (const [dd, get, r] of sensorRows) {
+    if (r._seen === false) continue;
+    let v; try { v = get(); } catch { v = "—"; }
+    if (dd.textContent !== v) dd.textContent = v;
+  }
+}
+
+// Extras some browsers have (mostly Chrome on Android): battery, magnetometer, light.
+let extraStarted = false;
+function startExtraSensors() {
+  if (extraStarted) return;
+  extraStarted = true;
+  if (navigator.getBattery) navigator.getBattery().then((b) => { raw.extra.battery = b; }).catch(() => {});
+  for (const [name, key, onRead] of [
+    ["Magnetometer", "magErr", (s) => { raw.extra.mag = { x: s.x, y: s.y, z: s.z }; if (tm) tm.extra("mag", raw.extra.mag); }],
+    ["AmbientLightSensor", "luxErr", (s) => { raw.extra.lux = s.illuminance; if (tm) tm.extra("light", s.illuminance); }],
+  ]) {
+    if (!(name in window)) { raw.extra[key] = "not available"; continue; }
+    try {
+      const sensor = new window[name]({ frequency: 5 });
+      sensor.addEventListener("reading", () => onRead(sensor));
+      sensor.addEventListener("error", (e) => { raw.extra[key] = e.error?.name === "NotAllowedError" ? "not allowed" : "not available"; });
+      sensor.start();
+    } catch { raw.extra[key] = "not available"; }
+  }
+}
 
 // ------------------------------------------------------------------ start --
 
@@ -566,6 +823,7 @@ function askForCompass() {
       .then((answer) => { if (answer !== "granted") compassBlocked(); })
       .catch(compassBlocked);
   } catch { compassBlocked(); }
+  try { DeviceMotionEvent.requestPermission().catch(() => {}); } catch {} // for the sensor panel
   setTimeout(() => {
     if (heading === null && !hints.compass) {
       hint("compass", IN_APP
@@ -589,6 +847,10 @@ async function load() {
     if (i !== 0) ticks.appendChild(l); // the N sits here
   }
   readPalette();
+  applyLayout(false);
+  measureDial();
+  if (window.ResizeObserver) new ResizeObserver(measureDial).observe($("wrap"));
+  else addEventListener("resize", measureDial);
   requestAnimationFrame(frame);
 
   try {
@@ -596,6 +858,7 @@ async function load() {
     let res = await fetch("data/places.json", { cache: "no-cache" });
     if (!res.ok) res = await fetch("data/shops.json", { cache: "no-cache" });
     const data = await res.json();
+    raw.extra.updated = data.updated;
     shops = (data.places || data.shops).map(([lat, lon, name, kind]) =>
       ({ lat, lon, name, kind: data.places ? kind : "s" }));
   } catch {
@@ -608,7 +871,7 @@ async function load() {
   if (IN_APP) hint("inapp", "Opened inside another app? Its built-in browser can block the compass and location. " +
     "If the arrows don't move, tap ⋯ or the share button and choose Open in Safari.");
   keepAwake();
-  setInterval(pickTargets, 30000); // re-check for a live lookup if you've moved
+  setInterval(pickTargets, UPDATE_MS); // distances, nearest places and list, twice a second
 
   // Tap a shop in the list to point the main arrow at it.
   othersEl.addEventListener("click", (e) => {
