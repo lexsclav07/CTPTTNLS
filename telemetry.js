@@ -15,20 +15,22 @@
   // per channel, in typed arrays that double in size as they fill.
 
   const TABLES = {
-    heading: { name: "Heading", cols: ["True heading (deg)", "Magnetic heading (deg)", "iOS compass heading (deg)"] },
-    tilt: { name: "Tilt", cols: ["Beta, front-back (deg)", "Gamma, left-right (deg)", "Alpha (deg)"] },
-    accel: { name: "Acceleration", cols: ["x (m/s^2)", "y (m/s^2)", "z (m/s^2)", "Absolute (m/s^2)"] },
-    gravity: { name: "Acceleration with gravity", cols: ["x (m/s^2)", "y (m/s^2)", "z (m/s^2)"] },
-    gyro: { name: "Rotation rate", cols: ["Beta (deg/s)", "Gamma (deg/s)", "Alpha (deg/s)"] },
-    gps: { name: "Location", precise: true,
+    heading: { gap: 1, name: "Heading", cols: ["True heading (deg)", "Magnetic heading (deg)", "iOS compass heading (deg)"] },
+    tilt: { gap: 1, name: "Tilt", cols: ["Beta, front-back (deg)", "Gamma, left-right (deg)", "Alpha (deg)"] },
+    accel: { gap: 1, name: "Acceleration", cols: ["x (m/s^2)", "y (m/s^2)", "z (m/s^2)", "Absolute (m/s^2)"] },
+    gravity: { gap: 1, name: "Acceleration with gravity", cols: ["x (m/s^2)", "y (m/s^2)", "z (m/s^2)"] },
+    gyro: { gap: 1, name: "Rotation rate", cols: ["Beta (deg/s)", "Gamma (deg/s)", "Alpha (deg/s)"] },
+    gps: { gap: 8, name: "Location", precise: true,
       cols: ["Latitude (deg)", "Longitude (deg)", "East (m)", "North (m)", "Altitude (m)", "Speed (m/s)",
         "Course (deg)", "Accuracy (m)", "Altitude accuracy (m)"] },
-    target: { name: "Target", cols: ["Distance (m)", "Bearing (deg)", "Arrow on screen (deg)"] },
-    fps: { name: "Frame rate", cols: ["Frames per second"] },
-    mag: { name: "Magnetometer", cols: ["x (uT)", "y (uT)", "z (uT)"] },
-    light: { name: "Ambient light", cols: ["Illuminance (lx)"] },
+    target: { gap: 3, name: "Target", cols: ["Distance (m)", "Bearing (deg)", "Arrow on screen (deg)"] },
+    fps: { gap: 2, name: "Frame rate", cols: ["Frames per second"] },
+    mag: { gap: 2, name: "Magnetometer", cols: ["x (uT)", "y (uT)", "z (uT)"] },
+    light: { gap: 2, name: "Ambient light", cols: ["Illuminance (lx)"] },
   };
   const MAX_SECONDS = 3600; // stops itself after an hour
+  // gap: seconds without a reading that count as a break in the recording (the
+  // page was in the background, say); graph lines aren't drawn across one.
 
   const data = {};
   let recording = false, startedAt = 0, pausedAt = 0, pausedTotal = 0, startedClock = null;
@@ -126,6 +128,7 @@
 
   function clear() {
     for (const k of Object.keys(data)) delete data[k];
+    cards.forEach((c) => { c.lo = undefined; });
     origin = null;
     startedAt = pausedTotal = 0;
     if (recording) { startedAt = performance.now(); startedClock = new Date(); }
@@ -223,41 +226,60 @@
     ctx.fillText(text, x, y);
   }
 
+  // "All" grows in steps rather than every frame, so the graph holds still.
+  const ALL_STEPS = [10, 20, 30, 60, 90, 120, 180, 240, 300, 450, 600, 900, 1200, 1800, 2700, 3600];
+
+  // Range of the data in view, before snapping (null if there's none).
+  function dataRange(view, tb, i0) {
+    let a = Infinity, b = -Infinity, wraps = false;
+    const half = view.range ? (view.range[1] - view.range[0]) / 2 : Infinity;
+    for (const [ci] of view.lines) {
+      const col = tb.c[ci];
+      let prev = NaN;
+      for (let i = i0; i < tb.n; i++) {
+        const y = col[i];
+        if (y !== y) continue;
+        if (y < a) a = y;
+        if (y > b) b = y;
+        if (Math.abs(y - prev) > half) wraps = true;
+        prev = y;
+      }
+    }
+    return isFinite(a) ? { a, b, wraps } : null;
+  }
+
   function drawTimeSeries(c) {
     const { view, ctx, w: W, h: H } = c, tb = data[view.table];
     const L = 38, R = 6, T = 6, B = 18, pw = W - L - R, ph = H - T - B;
-    let t1 = elapsed(), t0;
-    if (windowSec) { t0 = Math.max(0, t1 - windowSec); t1 = t0 + windowSec; } else { t0 = 0; t1 = Math.max(t1, 5); }
+    let t0, t1;
+    const now = elapsed();
+    if (windowSec) { t0 = Math.max(0, now - windowSec); t1 = t0 + windowSec; }
+    else { t0 = 0; t1 = ALL_STEPS.find((s) => s >= now * 1.02) || Math.ceil(now / 600) * 600; }
     const span = t1 - t0, i0 = tb ? firstAt(tb, t0) : 0;
-    work += tb ? (tb.n - i0) * (view.lines ? view.lines.length : 1) : 0;
+    work += tb ? (tb.n - i0) * view.lines.length : 0;
 
+    // Vertical range: fit the data in view, snapped to round numbers, growing
+    // at once but shrinking gently - so it doesn't bob as readings scroll off.
     let lo, hi;
+    const r = tb ? dataRange(view, tb, i0) : null;
     if (view.range) {
-      [lo, hi] = view.range;
-      // Angles: zoom in on what's there, unless it wraps (359 -> 0) in view.
-      let a = Infinity, b = -Infinity, wraps = false;
-      if (tb) for (const [ci] of view.lines) {
-        const col = tb.c[ci];
-        let prev = NaN;
-        for (let i = i0; i < tb.n; i++) {
-          const y = col[i];
-          if (y !== y) continue;
-          if (y < a) a = y; if (y > b) b = y;
-          if (Math.abs(y - prev) > (hi - lo) / 2) wraps = true;
-          prev = y;
-        }
-      }
-      if (isFinite(a) && !wraps) { const pad = Math.max((b - a) * 0.15, 5); lo = Math.max(lo, a - pad); hi = Math.min(hi, b + pad); }
-    } else {
-      lo = Infinity; hi = -Infinity;
-      if (tb) for (const [ci] of view.lines) {
-        const col = tb.c[ci];
-        for (let i = i0; i < tb.n; i++) { const y = col[i]; if (y < lo) lo = y; if (y > hi) hi = y; }
-      }
-      if (!isFinite(lo)) { lo = 0; hi = 1; }
-      if (view.min0) lo = Math.min(lo, 0);
-      if (hi - lo < 1e-6) { lo -= 1; hi += 1; } else { const pad = (hi - lo) * 0.08; hi += pad; if (!(view.min0 && lo === 0)) lo -= pad; }
+      [lo, hi] = view.range; // angles: zoom in on what's there, unless it wraps (359 -> 0) in view
+      if (r && !r.wraps) { const pad = Math.max((r.b - r.a) * 0.15, 5); lo = Math.max(lo, r.a - pad); hi = Math.min(hi, r.b + pad); }
+    } else if (!r) { lo = 0; hi = 1; }
+    else {
+      lo = view.min0 ? Math.min(r.a, 0) : r.a; hi = r.b;
+      if (hi - lo < 1e-6) { lo -= 1; hi += 1; }
     }
+    const step = ticks(lo, hi, 4).step / 2; // snap to half a grid step: steady, without wasting height
+    lo = Math.floor(lo / step + 1e-9) * step; hi = Math.ceil(hi / step - 1e-9) * step;
+    if (hi - lo < step) hi = lo + step;
+    if (view.range) { lo = Math.max(lo, view.range[0]); hi = Math.min(hi, view.range[1]); }
+    if (c.lo === undefined) { c.lo = lo; c.hi = hi; }
+    else {
+      c.lo = lo < c.lo ? lo : c.lo + (lo - c.lo) * 0.12;
+      c.hi = hi > c.hi ? hi : c.hi + (hi - c.hi) * 0.12;
+    }
+    lo = c.lo; hi = c.hi;
     const X = (t) => L + ((t - t0) / span) * pw, Y = (y) => T + (1 - (y - lo) / (hi - lo)) * ph;
 
     // grid and labels
@@ -290,40 +312,45 @@
     ctx.lineWidth = 1.5;
     ctx.lineJoin = "round";
     const jump = view.wrap ? (view.range[1] - view.range[0]) / 2 : Infinity; // angles: don't draw 359 -> 0 across the graph
+    const gap = TABLES[view.table].gap;                                    // nor across a break in the recording
+    const t = tb.t;
     for (const [ci, , colour] of view.lines) {
       const col = tb.c[ci];
       ctx.strokeStyle = colours[colour];
       ctx.beginPath();
       if (tb.n - i0 <= pw * 2) {
-        let prev = NaN;
+        let prev = NaN, prevT = -Infinity;
         for (let i = i0; i < tb.n; i++) {
           const y = col[i];
           if (y !== y) { prev = NaN; continue; }
-          if (prev !== prev || Math.abs(y - prev) > jump) ctx.moveTo(X(tb.t[i]), Y(y)); else ctx.lineTo(X(tb.t[i]), Y(y));
-          prev = y;
+          if (prev !== prev || Math.abs(y - prev) > jump || t[i] - prevT > gap) ctx.moveTo(X(t[i]), Y(y)); else ctx.lineTo(X(t[i]), Y(y));
+          prev = y; prevT = t[i];
         }
       } else {
-        // Too many points for the width: draw each pixel column's min-max.
-        // Angles that wrap (359 -> 0) inside or between columns aren't joined up.
-        let px = -1, mn = 0, mx = 0, first = 0, last = 0, prev = NaN;
+        // More readings than pixels: draw each pixel's min-max. The pixels sit
+        // on a fixed grid of time, so the same readings always share a pixel
+        // and the line doesn't shimmer as the graph scrolls.
+        const bw = span / pw;
+        let k = NaN, mn = 0, mx = 0, first = 0, last = 0, firstT = 0, lastT = 0, prev = NaN, prevT = -Infinity;
         const flush = () => {
-          if (px < 0) return;
-          const x = px + 0.5, join = Math.abs(first - prev) <= jump; // false at the start (prev is NaN)
-          if (mx - mn > jump) { // wraps inside this column
+          if (k !== k) return;
+          const x = X((k + 0.5) * bw);
+          const join = Math.abs(first - prev) <= jump && firstT - prevT <= gap; // false at the start (prev is NaN)
+          if (mx - mn > jump) { // wraps inside this pixel
             if (join) ctx.lineTo(x, Y(first)); else ctx.moveTo(x, Y(first));
             ctx.moveTo(x, Y(last));
           } else {
             if (join) ctx.lineTo(x, Y(mn)); else ctx.moveTo(x, Y(mn));
             ctx.lineTo(x, Y(mx));
           }
-          prev = last;
+          prev = last; prevT = lastT;
         };
         for (let i = i0; i < tb.n; i++) {
           const y = col[i];
           if (y !== y) continue;
-          const p = Math.floor(X(tb.t[i]));
-          if (p !== px) { flush(); px = p; mn = mx = first = y; } else { if (y < mn) mn = y; if (y > mx) mx = y; }
-          last = y;
+          const kk = Math.floor(t[i] / bw);
+          if (kk !== k) { flush(); k = kk; mn = mx = first = y; firstT = t[i]; } else { if (y < mn) mn = y; if (y > mx) mx = y; }
+          last = y; lastT = t[i];
         }
         flush();
       }
@@ -553,6 +580,7 @@
   const windowBtns = document.querySelectorAll("#tm-window button");
   windowBtns.forEach((b) => b.addEventListener("click", () => {
     windowSec = +b.dataset.s;
+    cards.forEach((c) => { c.lo = undefined; });
     windowBtns.forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
   }));
   for (const q of ["(prefers-color-scheme: dark)", "(prefers-contrast: more)"]) {
