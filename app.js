@@ -468,17 +468,37 @@ function frame(now) {
   [dialAngle, dialVel] = spring(dialAngle, dialVel, dialAngle + wrap180(-h - dialAngle), dt, turn);
   setTransform(dialEl, `rotate(${dialAngle.toFixed(2)}deg)`);
 
+  if (radar) {
+    sweep = (sweep + (dt * 360) / SWEEP_S) % 360;
+    setTransform(sweepEl, `rotate(${sweep.toFixed(1)}deg)`);
+  }
+
   for (let i = 0; i < ARROWS; i++) {
     const t = here && targets[i];
-    show(arrowEls[i], !!t);
-    if (!t) { angles[i] = null; continue; }
+    if (!t) { show(arrowEls[i], false); angles[i] = null; blips[i].angle = null; continue; }
     const b = bearing(here.lat, here.lon, t.shop.lat, t.shop.lon);
     const want = b - h;
-    if (angles[i] === null) { angles[i] = want; vel[i] = 0; }
-    [angles[i], vel[i]] = spring(angles[i], vel[i], angles[i] + wrap180(want - angles[i]), dt, turn);
+    if (radar) {
+      // The arrow stays where the sweep last saw its place until it comes round again.
+      const blip = blips[i];
+      if (sweepPassed(blip, t.shop, want, now)) {
+        blip.angle = want; blip.bearing = Math.round(b) % 360; blip.at = now;
+        ping(i ? "faint" : Math.abs(wrap180(want)) < ON_TARGET_DEG ? "lock" : "main");
+      }
+      show(arrowEls[i], blip.angle !== null);
+      if (blip.angle === null) { angles[i] = null; continue; }
+      angles[i] = blip.angle; vel[i] = 0;
+      bearings[i] = blip.bearing;
+      const glow = Math.exp((blip.at - now) / (SWEEP_S * 450)); // 1 as the sweep passes, 0.1 a turn later
+      setOpacity(arrowEls[i], (i ? 0.35 + 0.6 * glow : 0.6 + 0.4 * glow).toFixed(2));
+    } else {
+      show(arrowEls[i], true);
+      if (angles[i] === null) { angles[i] = want; vel[i] = 0; }
+      [angles[i], vel[i]] = spring(angles[i], vel[i], angles[i] + wrap180(want - angles[i]), dt, turn);
+      bearings[i] = Math.round(b) % 360;
+    }
     const scale = i === 0 && pop !== 1 ? ` scale(${pop.toFixed(4)})` : "";
     setTransform(arrowEls[i], `rotate(${angles[i].toFixed(2)}deg)${scale}`);
-    bearings[i] = Math.round(b) % 360;
   }
 
   placeLabels();
@@ -490,10 +510,11 @@ function frame(now) {
   const off = facing ? Math.abs(wrap180(angles[0])) : 0;
   // Arrow: show colour stop i, fade stop i+1 in over it (green, yellow, orange, red at 0/60/120/180°).
   const x = facing ? (Math.min(off, 180) / 60) : 0, seg = Math.min(Math.floor(x), 2), f = x - seg;
-  setOpacity(mainBase, facing ? "0" : "1");
-  mainTints.forEach((el, i) => setOpacity(el, !facing ? "0" : i === seg ? "1" : i === seg + 1 ? f.toFixed(3) : "0"));
+  const tinted = facing && !radar; // the radar is all one green
+  setOpacity(mainBase, tinted ? "0" : "1");
+  mainTints.forEach((el, i) => setOpacity(el, !tinted ? "0" : i === seg ? "1" : i === seg + 1 ? f.toFixed(3) : "0"));
   // Label: same colours, but only re-coloured every 5° (text has to be redrawn to change colour).
-  setColour(bearingEls[0], "color", facing ? arrowColour(Math.round(off / 5) * 5) : "");
+  setColour(bearingEls[0], "color", tinted ? arrowColour(Math.round(off / 5) * 5) : "");
 
   const on = facing && off < ON_TARGET_DEG;
   if (on && !wasOnTarget) {
@@ -575,6 +596,159 @@ function placeLabels() {
   }
   for (let i = 0; i < ARROWS; i++) if (!wanted[i]) show(labelEls[i], false);
 }
+
+// ------------------------------------------------------------------ radar --
+// Easter egg: tap the compass 5 times quickly. It becomes an old green radar
+// screen: a sweep goes round every 2.5 s and each arrow only moves when the
+// sweep passes the direction its place is really in, then glows and fades like
+// phosphor, with a sonar ping. 5 more taps switch it back.
+
+const SWEEP_S = 2.5;          // one turn, like a ship's radar at 24 rpm
+const RADAR_BG = "#000d04";
+const sweepEl = $("sweep");
+const themeMetas = [...document.querySelectorAll('meta[name="theme-color"]')];
+themeMetas.forEach((m) => { m.dataset.normal = m.content; });
+let radar = false, switching = false;
+let sweep = 0;                // degrees clockwise from the top of the screen
+// What the sweep last showed for each arrow: its angle on screen (null: not
+// seen yet), bearing and when, plus which side of the sweep its place was on.
+const blips = Array.from({ length: ARROWS }, () => ({ angle: null, bearing: 0, at: -Infinity, shop: null, side: null }));
+
+// Did the sweep pass this place since the last frame? Both move (turning the
+// phone moves the places), so check whether the place changed sides.
+function sweepPassed(blip, shop, want, now) {
+  const side = wrap180(want - sweep);
+  const before = blip.shop === shop ? blip.side : null; // a new place in this slot: start afresh
+  blip.shop = shop;
+  blip.side = side;
+  return before !== null && (before > 0) !== (side > 0) && Math.abs(side - before) < 90 &&
+    now - blip.at > SWEEP_S * 400; // once a turn, even when the phone wobbles right on the line
+}
+
+function setRadar(on) {
+  radar = on;
+  document.documentElement.classList.toggle("radar", on);
+  themeMetas.forEach((m) => { m.content = on ? RADAR_BG : m.dataset.normal; });
+  labelW.fill(0); // new font: measure the labels again
+  if (on) {
+    sweep = 0; // starts at the top, on an empty screen
+    setTransform(sweepEl, "rotate(0deg)");
+    for (const b of blips) Object.assign(b, { angle: null, at: -Infinity, shop: null, side: null });
+  } else {
+    arrowEls.forEach((el) => setOpacity(el, "")); // and they swing back to where things are now
+  }
+}
+
+// Switch like an old CRT: the picture squashes to a line, then a dot, and opens
+// out again in the other look.
+function toggleRadar() {
+  if (switching) return;
+  const on = !radar;
+  if (on) startAudio();
+  if (audio) try { playPower(audio, on); } catch {}
+  if (!on) setTimeout(() => { if (!radar && audio) Promise.resolve().then(() => audio.ctx.suspend()).catch(() => {}); }, 1500);
+  const wrap = $("wrap");
+  if (!wrap.animate) { setRadar(on); return; }
+  switching = true;
+  // (brighter as it shrinks, like the glowing line of a screen switching off)
+  const full = { transform: "none", filter: "brightness(1)" };
+  const line = { transform: "scale(1, 0.006)", filter: "brightness(3)" };
+  const dot = { transform: "scale(0.02, 0.006)", filter: "brightness(5)" };
+  const ease = "cubic-bezier(0.2, 0.9, 0.25, 1)";
+  const [close, open] = reduceMotion.matches
+    ? [[{ opacity: 1 }, { opacity: 0 }], [{ opacity: 0 }, { opacity: 1 }]]
+    : [[{ ...full, easing: "ease-in" }, { ...line, offset: 0.6, easing: "ease-in" }, dot],
+       [{ ...dot, easing: "ease-out" }, { ...line, offset: 0.35, easing: ease }, full]];
+  const shut = wrap.animate(close, { duration: 260, fill: "forwards" });
+  shut.onfinish = () => {
+    setRadar(on);
+    wrap.animate(open, { duration: 460 });
+    shut.cancel();
+    switching = false;
+  };
+}
+
+// Sound, made on the spot (no files): a sine ping with a long, dark echo, like
+// sonar in a film. Web Audio follows the iPhone's silent switch.
+let audio = null;
+function buildAudio(ctx) {
+  const out = ctx.createGain(), verb = ctx.createConvolver(), wet = ctx.createGain();
+  // The echo: 1.6 s of softened noise dying away, as a reverb.
+  const rate = ctx.sampleRate, len = Math.round(rate * 1.6), ir = ctx.createBuffer(2, len, rate);
+  for (let c = 0; c < 2; c++) {
+    const d = ir.getChannelData(c);
+    for (let i = 0, lp = 0; i < len; i++) {
+      lp += (Math.random() * 2 - 1 - lp) * 0.25;
+      d[i] = lp * Math.exp(-i / (rate * 0.32));
+    }
+  }
+  verb.buffer = ir;
+  out.gain.value = 0.8;
+  wet.gain.value = 0.5;
+  verb.connect(wet);
+  wet.connect(out);
+  out.connect(ctx.destination);
+  return { ctx, out, verb };
+}
+
+// iOS only lets a page start sound from a tap, so this is called on taps.
+function startAudio() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!audio && AC) audio = buildAudio(new AC());
+    if (audio && audio.ctx.state !== "running") Promise.resolve().then(() => audio.ctx.resume()).catch(() => {});
+  } catch { audio = null; }
+}
+
+// "main": the place the big arrow points at. "lock": the same, when you're
+// facing it. "faint": the other places, a quieter, shorter, higher blip.
+function playPing({ ctx, out, verb }, kind, t = ctx.currentTime) {
+  const f = kind === "lock" ? 1568 : kind === "main" ? 1175 : 1760; // G6, D6, A6
+  const peak = kind === "faint" ? 0.06 : 0.4, len = kind === "faint" ? 0.35 : 1.8;
+  const osc = ctx.createOscillator(), env = ctx.createGain();
+  osc.frequency.setValueAtTime(f, t);
+  osc.frequency.exponentialRampToValueAtTime(f * 0.97, t + len); // droops a touch, like sonar
+  env.gain.setValueAtTime(0.0001, t);
+  env.gain.exponentialRampToValueAtTime(peak, t + 0.005);
+  env.gain.exponentialRampToValueAtTime(0.0001, t + len);
+  osc.connect(env);
+  env.connect(out);
+  env.connect(verb);
+  osc.start(t);
+  osc.stop(t + len + 0.05);
+}
+function ping(kind) {
+  if (audio && audio.ctx.state === "running") try { playPing(audio, kind); } catch {}
+}
+
+// Switching on: a rising chirp. Off: a falling one.
+function playPower({ ctx, out, verb }, on, t = ctx.currentTime) {
+  const osc = ctx.createOscillator(), env = ctx.createGain();
+  osc.type = "triangle";
+  osc.frequency.setValueAtTime(on ? 180 : 1400, t);
+  osc.frequency.exponentialRampToValueAtTime(on ? 1400 : 120, t + 0.4);
+  env.gain.setValueAtTime(0.0001, t);
+  env.gain.exponentialRampToValueAtTime(0.2, t + 0.03);
+  env.gain.exponentialRampToValueAtTime(0.0001, t + 0.45);
+  osc.connect(env);
+  env.connect(out);
+  env.connect(verb);
+  osc.start(t);
+  osc.stop(t + 0.5);
+}
+
+// Five quick taps on the compass, each within 0.45 s of the last.
+let taps = 0, lastTap = 0;
+$("wrap").addEventListener("click", () => {
+  const now = performance.now();
+  taps = now - lastTap < 450 ? taps + 1 : 1;
+  lastTap = now;
+  if (taps >= 5) { taps = 0; toggleRadar(); }
+});
+// Sound stops while the page is hidden. Try to pick it up again on the way
+// back; iOS may wait for the next tap.
+document.addEventListener("click", () => { if (radar) startAudio(); });
+document.addEventListener("visibilitychange", () => { if (radar && !document.hidden) startAudio(); });
 
 // --------------------------------------------------------------- location --
 

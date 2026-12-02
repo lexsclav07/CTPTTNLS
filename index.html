@@ -75,10 +75,17 @@
 
     <div class="content">
       <div id="wrap" class="dial-wrap">
+        <!-- radar mode only (tap the compass 5 times): range rings and a line to where you're facing -->
+        <svg class="scope" viewBox="0 0 100 100" aria-hidden="true">
+          <circle cx="50" cy="50" r="16"/><circle cx="50" cy="50" r="32"/>
+          <path d="M50 98V50M2 50H98"/><path class="head" d="M50 50V2"/>
+        </svg>
         <svg id="dial" class="dial" viewBox="0 0 100 100" aria-hidden="true">
           <g id="ticks"></g>
           <text x="50" y="6" class="north">N</text>
         </svg>
+        <!-- radar mode only: the sweep, one layer the GPU turns -->
+        <div id="sweep" class="sweep" aria-hidden="true"></div>
 
         <!-- Each arrow and label is its own small layer that the GPU just rotates
              or slides, so turning the phone never redraws anything. The arrow
@@ -110,6 +117,8 @@
           <div id="l5" class="lbl"><span class="k">5</span><span class="b"></span></div>
           <div id="l0" class="lbl main-lbl"><span class="b"></span><span class="k"></span></div>
         </div>
+        <!-- radar mode only: scanlines and a darker edge, like an old screen -->
+        <div class="crt" aria-hidden="true"></div>
       </div>
 
       <!-- Portrait: these just stack under the compass. Landscape: a column on the right. -->
