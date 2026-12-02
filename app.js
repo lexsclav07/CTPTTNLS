@@ -22,7 +22,9 @@ const DECLINATION_GRID = [
 ];
 
 // data/places.json covers this box (Sydney, Central Coast, Newcastle, Hunter);
-// the rest of Australia comes from data/tiles/, and overseas from OpenStreetMap live.
+// the rest of Australia comes from data/tiles/, and overseas from OpenStreetMap
+// live. Places that sell cigarettes come from data/tobacco/ (all of Australia),
+// only when "Cigarettes" is ticked.
 const REGION = { s: -34.25, w: 150.4, n: -32.5, e: 152.3 };
 const OVERPASS = [
   "https://overpass-api.de/api/interpreter",
@@ -85,13 +87,19 @@ let wasOnTarget = false;
 let needsTap = false;
 let locationOff = false;
 let decl = 12.8;         // magnetic declination where you are
-let live = null;         // {lat, lon, shops} from OpenStreetMap when outside REGION
-let nextLiveFetch = 0;   // don't hammer the free API
+// Places looked up around you: drinks outside REGION, and places that sell
+// cigarettes anywhere. found: {lat, lon, shops, source}; next: when to look
+// again (don't hammer the free API); failed: the last try didn't get through.
+const lookups = {
+  drinks: { found: null, next: 0, failed: false },
+  smokes: { found: null, next: 0, failed: false },
+};
 let tm = null;           // telemetry recorder; telemetry.js fills this in
 let pinned = null;       // a shop picked from the list, or null to follow the nearest (not saved:
                          // a pick lasts while you're using the app, see "Back to nearest")
 let imperial = false;    // miles and feet instead of km and m
-let kinds = new Set("spbc"); // which kinds of place to point at
+const USUAL_KINDS = "spbc";  // bottle shops, pubs, bars, clubs; "t" (cigarettes) is opt-in
+let kinds = new Set(USUAL_KINDS); // which kinds of place to point at
 try {
   localStorage.removeItem("pinned"); // older versions remembered the pick between visits
   imperial = localStorage.getItem("units") === "imperial";
@@ -141,9 +149,10 @@ function declination(lat, lon) {
 // ------------------------------------------------- shops outside the list --
 // Outside the built-in area, places come from the Australia-wide tiles the
 // daily update builds (1-degree squares served from this site: quick, and
-// they don't depend on anyone else's server). Overseas - or if the tiles
-// can't be loaded - ask OpenStreetMap live, starting small so a busy server
-// still answers quickly.
+// they don't depend on anyone else's server). Places that sell cigarettes
+// always come from tiles of their own. Overseas - or if the tiles can't be
+// loaded - ask OpenStreetMap live, starting small so a busy server still
+// answers quickly.
 
 const inRegion = ({ lat, lon }) => lat >= REGION.s && lat <= REGION.n && lon >= REGION.w && lon <= REGION.e;
 
@@ -153,34 +162,37 @@ async function getJson(url, ms) {
   return res.json();
 }
 
-let tileIndex;              // {"-38_144": number of places, ...}; null if it can't be had
-const tileCache = new Map(); // tile -> Promise of its places
+// Australia-wide lists cut into 1° squares, so only the few around you download.
+const TILES = {
+  drinks: { dir: "data/tiles", index: undefined, cache: new Map() },  // index: {"-38_144": count}; null if it can't be had
+  smokes: { dir: "data/tobacco", index: undefined, cache: new Map() },
+};
 
-function loadTile(key) {
-  if (!tileCache.has(key)) {
-    tileCache.set(key, getJson(`data/tiles/${key}.json`, 20000)
+function loadTile(set, key) {
+  if (!set.cache.has(key)) {
+    set.cache.set(key, getJson(`${set.dir}/${key}.json`, 20000)
       .then((rows) => rows.map(([lat, lon, name, kind]) => ({ lat, lon, name, kind })))
-      .catch((err) => { tileCache.delete(key); throw err; }));
+      .catch((err) => { set.cache.delete(key); throw err; }));
   }
-  return tileCache.get(key);
+  return set.cache.get(key);
 }
 
 // The 3 x 3 squares around you (about 300 km across), widening in the bush
-// until there's enough to point at. [] = no tiles near you (overseas).
-async function tilesAround({ lat, lon }) {
-  if (tileIndex === undefined) {
-    try { tileIndex = (await getJson("data/tiles/index.json", 15000)).tiles; } catch { tileIndex = null; }
+// until there's enough to point at. [] = no squares near you (overseas).
+async function tilesAround(set, { lat, lon }) {
+  if (set.index === undefined) {
+    try { set.index = (await getJson(`${set.dir}/index.json`, 15000)).tiles; } catch { set.index = null; }
   }
-  if (!tileIndex) return null;
+  if (!set.index) return null;
   const ty = Math.floor(lat), tx = Math.floor(lon);
   let found = [];
   for (let r = 1; r <= 4; r++) {
     const keys = [];
     for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
-      if (tileIndex[`${ty + dy}_${tx + dx}`]) keys.push(`${ty + dy}_${tx + dx}`);
+      if (set.index[`${ty + dy}_${tx + dx}`]) keys.push(`${ty + dy}_${tx + dx}`);
     }
     // Use whatever squares arrived; one failed download shouldn't sink the rest.
-    const got = await Promise.allSettled(keys.map(loadTile));
+    const got = await Promise.allSettled(keys.map((key) => loadTile(set, key)));
     if (keys.length && got.every((g) => g.status === "rejected")) throw got[0].reason;
     found = got.flatMap((g) => (g.status === "fulfilled" ? g.value : []));
     if (found.filter((p) => kinds.has(p.kind)).length > ARROWS || found.length > 6000) break;
@@ -188,63 +200,88 @@ async function tilesAround({ lat, lon }) {
   return found;
 }
 
-async function overpassAround({ lat, lon }, radius) {
+// Live from OpenStreetMap (overseas, or if the squares can't be had). The same
+// places the scripts collect: {n} stands for "near you".
+const LIVE_QUERY = {
+  drinks: 'nwr["shop"~"^(alcohol|wine)$"]{n};nwr["amenity"~"^(pub|bar|nightclub)$"]["name"]{n};',
+  smokes: 'nwr["shop"~"^(tobacco|convenience)$"]{n};nwr["amenity"="fuel"]{n};nwr["tobacco"="yes"]{n};',
+};
+
+// Which kind of place this is, or null to skip it (scripts/update_tobacco.py
+// has the same rules: no members-only, private or unattended pumps).
+function osmKind(t) {
+  if (t.shop === "alcohol" || t.shop === "wine") return "s";
+  const drink = { pub: "p", bar: "b", nightclub: "c" }[t.amenity];
+  if (drink) return drink;
+  if (t.tobacco === "no") return null;
+  if (t.amenity === "fuel" && (t.automated === "yes" || t.self_service === "only" || t.shop === "no" ||
+      t.access === "private" || t.access === "no" || /\bcostco\b/i.test(`${t.brand || ""} ${t.name || ""}`))) return null;
+  return "t";
+}
+const UNNAMED = { s: "Bottle shop", tobacco: "Tobacconist", convenience: "Convenience store", fuel: "Petrol station" };
+
+async function overpassAround(which, { lat, lon }, radius) {
   const near = `(around:${radius},${lat},${lon})`;
-  const q = `[out:json][timeout:20];(nwr["shop"~"^(alcohol|wine)$"]${near};nwr["amenity"~"^(pub|bar|nightclub)$"]["name"]${near};);out center tags;`;
+  const q = `[out:json][timeout:20];(${LIVE_QUERY[which].split("{n}").join(near)});out center tags;`;
   let lastErr;
   for (const url of OVERPASS) {
     try {
       return (await getJson(`${url}?data=${encodeURIComponent(q)}`, 15000)).elements.map((el) => {
-        const t = el.tags || {};
-        let name = t.name || t.brand || "Bottle shop";
+        const t = el.tags || {}, kind = osmKind(t);
+        let name = t.name || t.brand || UNNAMED[kind] || UNNAMED[t.shop] || UNNAMED[t.amenity] || "Shop";
         if (t.branch && !name.toLowerCase().includes(t.branch.toLowerCase())) name += ` ${t.branch}`;
-        const kind = t.shop ? "s" : { pub: "p", bar: "b", nightclub: "c" }[t.amenity];
         return { lat: el.lat ?? el.center?.lat, lon: el.lon ?? el.center?.lon, name, kind };
-      }).filter((shop) => shop.lat != null);
+      }).filter((shop) => shop.lat != null && shop.kind);
     } catch (err) { lastErr = err; }
   }
   throw lastErr;
 }
 
-let lookupFailed = false;
-async function fetchNearby() {
-  nextLiveFetch = Infinity; // one lookup at a time
+async function lookUp(which) {
+  const l = lookups[which];
+  l.next = Infinity; // one lookup at a time
   const at = { ...here };
-  if (!live && !lookupFailed) { distEl.textContent = ""; status("Searching…"); }
   try {
-    let found = await tilesAround(at).catch(() => null), source = "Australia-wide list";
+    let found = await tilesAround(TILES[which], at).catch(() => null), source = "Australia-wide list";
     if (!found || !found.length) {
       source = "OpenStreetMap (live)";
       for (const radius of [4000, 20000, 80000]) { // small first: quick even when servers are busy
-        found = await overpassAround(at, radius);
+        found = await overpassAround(which, at, radius);
         if (found.length) break;
       }
     }
-    live = { ...at, shops: found, source };
-    lookupFailed = false;
+    l.found = { ...at, shops: found, source };
+    l.failed = false;
     clearHint("network");
   } catch {
-    lookupFailed = true;
-    if (!live) status("No signal");
+    l.failed = true;
     hint("network", "Couldn't reach the map server for places near you. It tries again every 30 seconds; " +
       "busy servers usually answer within a minute or two.");
-    return;
   } finally {
-    nextLiveFetch = Date.now() + (lookupFailed ? 30000 : 2000);
+    l.next = Date.now() + (l.failed ? 30000 : 2000);
   }
   pickTargets();
+}
+
+// The places from the last lookup around you; starts a new one if there's none
+// yet or you've moved 5 km. null until the first one arrives.
+function around(which) {
+  const l = lookups[which];
+  const moved = l.found && metres(here.lat, here.lon, l.found.lat, l.found.lon) > 5000;
+  if ((!l.found || moved) && Date.now() >= l.next) lookUp(which);
+  return l.found && l.found.shops;
 }
 
 // ---------------------------------------------------------------- picking --
 
 function pickTargets() {
   if (!here) return;
-  const outside = !inRegion(here);
-  if (outside) {
-    const moved = live && metres(here.lat, here.lon, live.lat, live.lon) > 5000;
-    if ((!live || moved) && Date.now() >= nextLiveFetch) fetchNearby();
-    if (!live) return;
-  }
+  // Where to look: drinks in the built-in list (outside it, the squares around
+  // you), and places that sell cigarettes when that's ticked.
+  const lists = [], waiting = [];
+  const use = (which) => { const found = around(which); if (found) lists.push(found); else waiting.push(which); };
+  if ([...kinds].some((k) => k !== "t")) { if (inRegion(here)) lists.push(shops); else use("drinks"); }
+  if (kinds.has("t")) use("smokes");
 
   // Keep the closest few without sorting the whole list (skipping a picked shop,
   // which always takes the main arrow).
@@ -252,7 +289,7 @@ function pickTargets() {
   // place) is plenty to sort them; the winners get the exact distance below.
   const best = [];
   const kx = Math.cos(rad(here.lat)), hl = here.lat, hn = here.lon;
-  for (const shop of outside ? live.shops : shops) {
+  for (const list of lists) for (const shop of list) {
     if (!kinds.has(shop.kind) || shop === pinned ||
         (pinned && shop.lat === pinned.lat && shop.lon === pinned.lon)) continue;
     const dx = (shop.lon - hn) * kx, dy = shop.lat - hl;
@@ -279,7 +316,7 @@ function pickTargets() {
     if (needsTap) status("Tap anywhere to start"); else showShop(best[0].shop);
   } else {
     distEl.textContent = "";
-    status("None nearby");
+    status(!waiting.length ? "None nearby" : waiting.every((w) => lookups[w].failed) ? "No signal" : "Searching…");
   }
 
   // The next five, smaller, under the main readout. This runs every half
@@ -897,7 +934,7 @@ const SENSORS = [
   ]],
   ["Pointing at", [
     ["Place", () => (targets[0] ? targets[0].shop.name : "—")],
-    ["Kind", () => (targets[0] ? { s: "Bottle shop", p: "Pub", b: "Bar", c: "Club" }[targets[0].shop.kind] : "—")],
+    ["Kind", () => (targets[0] ? { s: "Bottle shop", p: "Pub", b: "Bar", c: "Club", t: "Sells cigarettes" }[targets[0].shop.kind] : "—")],
     ["Coordinates", () => (targets[0] ? `${targets[0].shop.lat.toFixed(5)}, ${targets[0].shop.lon.toFixed(5)}` : "—")],
     ["Distance", () => (targets[0] ? num(targets[0].d, 0, " m") : "—")],
     ["Bearing", () => (targets[0] ? `${bearings[0]}°` : "—")],
@@ -905,10 +942,12 @@ const SENSORS = [
     ["Picked by you", () => yesNo(!!pinned)],
   ]],
   ["Data", [
-    ["Source", () => (here && !inRegion(here) ? live?.source ?? (lookupFailed ? "unreachable" : "loading") : "Built-in list")],
-    ["Places loaded", () => String(here && !inRegion(here) ? live?.shops.length ?? 0 : shops.length)],
+    ["Source", () => (here && !inRegion(here) ? lookups.drinks.found?.source ?? (lookups.drinks.failed ? "unreachable" : "loading") : "Built-in list")],
+    ["Places loaded", () => String(here && !inRegion(here) ? lookups.drinks.found?.shops.length ?? 0 : shops.length)],
+    ["Cigarette places", () => (!kinds.has("t") ? "not ticked" : lookups.smokes.found
+      ? `${lookups.smokes.found.shops.length} (${lookups.smokes.found.source})` : lookups.smokes.failed ? "unreachable" : "loading")],
     ["List updated", () => raw.extra.updated || "—"],
-    ["Showing", () => [...kinds].map((k) => ({ s: "bottle shops", p: "pubs", b: "bars", c: "clubs" }[k])).join(", ")],
+    ["Showing", () => [...kinds].map((k) => ({ s: "bottle shops", p: "pubs", b: "bars", c: "clubs", t: "cigarettes" }[k])).join(", ")],
     ["Units", () => (imperial ? "imperial" : "metric")],
   ]],
   ["Device", [
@@ -1101,7 +1140,8 @@ async function load() {
   const items = menu.querySelectorAll("[data-kind]");
   const showKinds = () => {
     items.forEach((b) => b.setAttribute("aria-checked", String(kinds.has(b.dataset.kind))));
-    filterBtn.classList.toggle("active", kinds.size < items.length);
+    // filled when you've changed what's shown
+    filterBtn.classList.toggle("active", kinds.size !== USUAL_KINDS.length || [...USUAL_KINDS].some((k) => !kinds.has(k)));
   };
   const openMenu = (open) => {
     menu.classList.toggle("open", open);

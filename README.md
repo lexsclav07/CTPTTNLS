@@ -31,6 +31,10 @@ full-screen like an app.
   pubs, bars and clubs (RSLs, leagues, bowling clubs and nightclubs), from NSW
   hotel, small bar and club licences plus OpenStreetMap
   (`scripts/update_places.py` builds `data/places.json`).
+- Tick **Cigarettes** in the same menu to point at places that sell them too
+  (or only them): tobacconists, convenience stores and staffed petrol
+  stations, from OpenStreetMap for all of Australia. It's off unless you tick
+  it, and the list only downloads once you do.
 - The look follows Apple's Human Interface Guidelines: iOS system colours,
   Light/Dark Mode, Dynamic Type, spring animations and Reduce Motion support.
 
@@ -43,6 +47,7 @@ Everything runs in the browser. It doesn't call any paid API.
 | Your position | Browser geolocation (GPS) |
 | Your heading | Phone compass (`deviceorientation`), corrected from magnetic to true north using a WMM2025 declination table for Australia (+12.8° in Sydney, −1.5° in Perth) |
 | Places | Sydney, Central Coast, Newcastle and the Hunter: `data/places.json` (NSW licences + OpenStreetMap). The rest of Australia: `data/tiles/`, every bottle shop, pub, bar and club on OpenStreetMap cut into 1° squares, so the app only downloads the few around you (`scripts/update_tiles.py`). All rebuilt daily by GitHub Actions. Overseas, places are looked up live from OpenStreetMap's free Overpass API |
+| Cigarettes | `data/tobacco/`, the same 1° squares for all of Australia (`scripts/update_tobacco.py`), downloaded only when ticked |
 
 ## Data
 
@@ -57,6 +62,13 @@ Everything runs in the browser. It doesn't call any paid API.
    collected too, but the app doesn't use them.)
    © OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright).
 3. **`data/extra-shops.json`.** Your own additions as `[lat, lon, "Name"]`.
+
+`scripts/update_tobacco.py` builds `data/tobacco/` from OpenStreetMap:
+`shop=tobacco`, `shop=convenience`, `amenity=fuel` and anything tagged
+`tobacco=yes`. It leaves out places tagged `tobacco=no`, unattended,
+members-only and private pumps, newsagents and vape shops. A petrol station
+and its shop are often mapped separately, so places within 30 m of each other
+count once.
 
 A missing shop can also be added on
 [openstreetmap.org](https://www.openstreetmap.org). Outside the built-in area

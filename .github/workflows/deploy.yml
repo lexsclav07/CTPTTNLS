@@ -44,6 +44,14 @@ jobs:
         timeout-minutes: 25
         run: python3 scripts/update_tiles.py
 
+      # Places that sell cigarettes (tobacconists, convenience stores, petrol
+      # stations), all of Australia; the app only loads them if "Cigarettes" is ticked.
+      - name: Refresh cigarette places
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.refresh)
+        continue-on-error: true
+        timeout-minutes: 25
+        run: python3 scripts/update_tobacco.py
+
       # Only commits when the shop list actually changed. It's authored as the
       # repo owner (GitHub no-reply address) so the refresh counts on your
       # contribution graph; delete these two git config lines to commit as
@@ -73,6 +81,7 @@ jobs:
             rm -rf test/.github test/scripts test/data/sources
             cp data/shops.json data/places.json test/data/
             if [ -d data/tiles ]; then rm -rf test/data/tiles && cp -r data/tiles test/data/tiles; fi
+            if [ -d data/tobacco ]; then rm -rf test/data/tobacco && cp -r data/tobacco test/data/tobacco; fi
             sed -i "s/?v=dev/?v=test-$(git rev-parse --short FETCH_HEAD)/g" test/index.html
           fi
 

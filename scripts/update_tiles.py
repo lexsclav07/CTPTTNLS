@@ -30,14 +30,17 @@ AUSTRALIA = (-44.0, 112.5, -9.5, 154.0)  # south, west, north, east: mainland + 
 OSM_KIND = {"pub": "p", "bar": "b", "nightclub": "c"}
 
 
-def query(bbox, seconds):
+# What to download: Overpass statements, {b} standing for the box.
+DRINKS = ('nwr["shop"~"^(alcohol|wine)$"]{b};'
+          'nwr["amenity"~"^(pub|bar|nightclub)$"]["name"]{b};')
+
+
+def query(bbox, seconds, what=DRINKS):
     s, w, n, e = bbox
-    b = f"({s},{w},{n},{e})"
-    return (f'[out:json][timeout:{seconds}];(nwr["shop"~"^(alcohol|wine)$"]{b};'
-            f'nwr["amenity"~"^(pub|bar|nightclub)$"]["name"]{b};);out center tags;')
+    return f"[out:json][timeout:{seconds}];(" + what.format(b=f"({s},{w},{n},{e})") + ");out center tags;"
 
 
-def fetch(bbox, depth=0):
+def fetch(bbox, depth=0, what=DRINKS):
     """Everything in bbox. Ask for it all at once (one request is far quicker than
     many on a busy server); if that fails, try the next server, then quarters."""
     seconds = 600 if depth == 0 else 180
@@ -46,11 +49,11 @@ def fetch(bbox, depth=0):
     for url in endpoints:
         for attempt in range(3):
             try:
-                body = json.loads(u.get(url, urllib.parse.urlencode({"data": query(bbox, seconds)}).encode(),
-                                        timeout=seconds + 60))
-                if re.search(r"error|timed out|out of memory", body.get("remark", ""), re.I):
-                    raise RuntimeError(body["remark"])
-                return body["elements"]
+                res = json.loads(u.get(url, urllib.parse.urlencode({"data": query(bbox, seconds, what)}).encode(),
+                                       timeout=seconds + 60))
+                if re.search(r"error|timed out|out of memory", res.get("remark", ""), re.I):
+                    raise RuntimeError(res["remark"])
+                return res["elements"]
             except Exception as err:  # noqa: BLE001
                 last = err
                 print(f"  {url.split('/')[2]} {bbox}: {err}", file=sys.stderr)
@@ -64,7 +67,7 @@ def fetch(bbox, depth=0):
     mlat, mlon = (s + n) / 2, (w + e) / 2
     out = []
     for part in ((s, w, mlat, mlon), (s, mlon, mlat, e), (mlat, w, n, mlon), (mlat, mlon, n, e)):
-        out += fetch(part, depth + 1)
+        out += fetch(part, depth + 1, what)
     return out
 
 
@@ -115,14 +118,23 @@ def main():
             kept.append(p)
         tiles[key] = kept
 
+    total, changed = save_tiles(tiles, out_dir, minimum=5000)
+    kinds = {k: sum(1 for v in tiles.values() for p in v if p[3] == k) for k in "spbc"}
+    print(f"tiles: {total} places in {len(tiles)} tiles ({changed} changed) - {kinds['s']} bottle shops, "
+          f"{kinds['p']} pubs, {kinds['b']} bars, {kinds['c']} clubs")
+
+
+def save_tiles(tiles, out_dir, minimum):
+    """Write {square: [places]} to out_dir, one file per square plus index.json.
+    A download that looks short leaves the old files alone."""
     total = sum(len(v) for v in tiles.values())
     index_file = out_dir / "index.json"
     try:
         previous = sum(json.loads(index_file.read_text())["tiles"].values())
     except (OSError, ValueError, KeyError):
         previous = 0
-    if total < 5000 or total < previous * 0.8:
-        sys.exit(f"Only got {total} places (had {previous}); keeping the old tiles.")
+    if total < minimum or total < previous * 0.8:
+        sys.exit(f"Only got {total} places (had {previous}); keeping the old tiles in {out_dir}.")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     changed = 0
@@ -139,9 +151,7 @@ def main():
     if changed or not index_file.exists():
         counts = {k: len(v) for k, v in sorted(tiles.items())}
         index_file.write_text(json.dumps({"updated": date.today().isoformat(), "tiles": counts}, indent=0) + "\n")
-    kinds = {k: sum(1 for v in tiles.values() for p in v if p[3] == k) for k in "spbc"}
-    print(f"tiles: {total} places in {len(tiles)} tiles ({changed} changed) - {kinds['s']} bottle shops, "
-          f"{kinds['p']} pubs, {kinds['b']} bars, {kinds['c']} clubs")
+    return total, changed
 
 
 if __name__ == "__main__":
