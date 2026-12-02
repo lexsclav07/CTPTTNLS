@@ -318,10 +318,15 @@ function screenAngle() {
   return (screen.orientation && screen.orientation.angle) || window.orientation || 0;
 }
 
+let lastHeadingAt = 0;
 function onHeading(magnetic) {
   if (heading === null) { clearHint("compass"); clearHint("inapp"); } // readings are coming in
-  const h = rad(magnetic + decl);
-  if (heading === null) { hx = Math.cos(h); hy = Math.sin(h); }
+  const h = rad(magnetic + decl), now = performance.now();
+  // First reading, or the first after a pause (e.g. back from another tab):
+  // start from it instead of sliding over from where the phone used to point.
+  // The dial and arrows still turn smoothly; they have their own springs.
+  if (heading === null || now - lastHeadingAt > 1000) { hx = Math.cos(h); hy = Math.sin(h); }
+  lastHeadingAt = now;
   hx += (Math.cos(h) - hx) * 0.25;
   hy += (Math.sin(h) - hy) * 0.25;
   heading = (deg(Math.atan2(hy, hx)) + 360) % 360;

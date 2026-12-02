@@ -445,6 +445,9 @@
 
   // Frame rate (every quarter second) and the hour limit, from the app's frame loop.
   let fpsFrames = 0, fpsSince = 0;
+  // Frames stop while the page is in the background: start a fresh count on the
+  // way back rather than logging the time away as one very slow frame.
+  document.addEventListener("visibilitychange", () => { fpsFrames = 0; fpsSince = 0; });
   function frame(now) {
     fpsFrames++;
     if (!fpsSince) fpsSince = now;
