@@ -934,6 +934,7 @@
 {"lat": -33.66033, "lon": 151.30849, "kind": "b", "name": "The Newport", "suburb": ""},
 {"lat": -33.66023, "lon": 151.30908, "kind": "p", "name": "The Newport", "suburb": ""},
 {"lat": -33.65554, "lon": 150.87404, "kind": "p", "name": "Vineyard Hotel", "suburb": "Vineyard"},
+{"lat": -33.65452, "lon": 151.31952, "kind": "b", "name": "Mrs Robertsons", "suburb": ""},
 {"lat": -33.63761, "lon": 151.32892, "kind": "p", "name": "The Yorkshire Rose", "suburb": "Avalon Beach"},
 {"lat": -33.63672, "lon": 151.32957, "kind": "b", "name": "Awaken", "suburb": "Avalon Beach"},
 {"lat": -33.6358, "lon": 151.33172, "kind": "b", "name": "Bangalley Bar", "suburb": ""},
