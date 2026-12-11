@@ -136,7 +136,7 @@
 [-33.88403, 150.89199, "7-Eleven", "t"],
 [-33.88401, 150.92559, "TA Convenience Store", "t"],
 [-33.88395, 150.69413, "Shell", "t"],
-[-33.8832, 150.86561, "7-Eleven", "t"],
+[-33.88312, 150.86566, "7-Eleven", "t"],
 [-33.88267, 150.9985, "Dalja", "t"],
 [-33.88026, 150.79458, "IGA", "t"],
 [-33.87991, 150.79175, "Apex Petroleum", "t"],
@@ -434,7 +434,6 @@
 [-33.60731, 150.81919, "Reject Shop", "t"],
 [-33.60562, 150.82347, "EG Australia", "t"],
 [-33.60054, 150.75132, "EG Australia", "t"],
-[-33.59381, 150.91646, "BP Service Station", "t"],
 [-33.59367, 150.91676, "Convenience store", "t"],
 [-33.58687, 150.85972, "BP", "t"],
 [-33.58447, 150.24665, "Foodary Mt Victoria", "t"],
@@ -465,6 +464,6 @@
 [-33.40978, 150.06552, "Wallerawang Service Station", "t"],
 [-33.39741, 150.08349, "Petrol station", "t"],
 [-33.38494, 150.98604, "Shell Wisemans Ferry", "t"],
-[-33.36549, 150.70957, "Colo Heights Service Station Restaurant and Cafe", "t"],
+[-33.36554, 150.70958, "Colo Heights Service Station Restaurant and Cafe", "t"],
 [-33.29857, 150.03299, "Cullen Bullen General Store", "t"]
 ]
