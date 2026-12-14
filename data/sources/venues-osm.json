@@ -967,6 +967,7 @@
 {"lat": -33.48425, "lon": 151.32563, "kind": "p", "name": "Woy Woy Hotel", "suburb": ""},
 {"lat": -33.48394, "lon": 151.32474, "kind": "p", "name": "The Bayview Hotel", "suburb": ""},
 {"lat": -33.46929, "lon": 151.38257, "kind": "p", "name": "Kincumber Hotel", "suburb": ""},
+{"lat": -33.46647, "lon": 151.41561, "kind": "p", "name": "Saltwater Bar and Bistro", "suburb": "Avoca Beach"},
 {"lat": -33.44772, "lon": 151.44518, "kind": "b", "name": "Florida Beach Bar", "suburb": ""},
 {"lat": -33.44726, "lon": 151.44329, "kind": "b", "name": "Void Bar", "suburb": ""},
 {"lat": -33.44711, "lon": 151.44321, "kind": "b", "name": "Void", "suburb": ""},
