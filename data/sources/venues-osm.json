@@ -581,7 +581,7 @@
 {"lat": -33.87285, "lon": 151.20197, "kind": "c", "name": "HOME", "suburb": ""},
 {"lat": -33.87268, "lon": 151.12585, "kind": "p", "name": "Illinois Hotel Five Dock", "suburb": ""},
 {"lat": -33.87265, "lon": 151.20586, "kind": "p", "name": "Hotel Sweeney's", "suburb": ""},
-{"lat": -33.87257, "lon": 151.20205, "kind": "b", "name": "Blackbird Café", "suburb": ""},
+{"lat": -33.87257, "lon": 151.20205, "kind": "b", "name": "Blackbird Café", "suburb": "Darling Harbour"},
 {"lat": -33.87251, "lon": 151.21683, "kind": "p", "name": "East Sydney Hotel", "suburb": ""},
 {"lat": -33.87233, "lon": 151.2244, "kind": "b", "name": "Dear Sainte Éloise", "suburb": ""},
 {"lat": -33.8723, "lon": 151.20797, "kind": "p", "name": "Arthouse Hotel", "suburb": "Sydney"},
